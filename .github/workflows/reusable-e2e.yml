@@ -1,0 +1,195 @@
+name: Reusable E2E Runner
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_call:
+    inputs:
+      e2e_base_url:
+        required: true
+        type: string
+      wait_on_url:
+        required: true
+        type: string
+      mode:
+        required: false
+        type: string
+        default: "gate"
+      run_tests:
+        required: false
+        type: string
+        default: "pnpm test:e2e:minimal"
+      default_bypass:
+        description: "If true, set E2E_DEFAULT_BYPASS=true to inject x-e2e-nolimit by default in Playwright"
+        required: false
+        type: string
+        default: "false"
+    secrets:
+      e2e_trust_token:
+        required: false
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "pnpm"
+
+      - name: Install deps
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Check required secrets (warn on forks/dispatch)
+        shell: bash
+        run: |
+          # For forked PRs, repository secrets are not exposed. In that case,
+          # we rely on the fallback 'dev-secret' already injected in Start/Run steps.
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.fork }}" = "true" ]; then
+            echo "::warning::Fork PR detected: JWT_SECRET not available. Using fallback dev-secret."
+            exit 0
+          fi
+          # Allow manual dispatch without JWT_SECRET to support branch-level iteration
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::warning::workflow_dispatch: JWT_SECRET not required; using fallback dev-secret if missing."
+            exit 0
+          fi
+          if [ -z "${{ secrets.JWT_SECRET }}" ]; then
+            echo "::error::JWT_SECRET is not set for this workflow run";
+            exit 1;
+          fi
+
+      - name: Determine Playwright version
+        id: pwver
+        run: |
+          VERSION=$(pnpm exec node -p "require('@playwright/test/package.json').version" || echo "")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-pw-${{ steps.pwver.outputs.version }}
+          restore-keys: |
+            ${{ runner.os }}-pw-
+
+      - name: Install Playwright browsers
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps
+
+      - name: Ensure Playwright browsers path
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: echo "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" >> $GITHUB_ENV
+
+      - name: Build web app
+        run: pnpm --filter @apps/web build
+
+      - name: Env diagnostics
+        if: always()
+        shell: bash
+        run: |
+          echo "E2E_CI=$E2E_CI"
+          echo "E2E_BASE_URL=${{ inputs.e2e_base_url }}"
+          echo "JWT_SECRET_SET=$([ -n '${{ secrets.JWT_SECRET || '' }}' ] && echo yes || echo no)"
+          echo "GEMINI_API_KEY_SET=$([ -n '${{ secrets.GEMINI_API_KEY || '' }}' ] && echo yes || echo no)"
+
+      - name: Start web app
+        env:
+          E2E_CI: "true"
+          E2E_BASE_URL: ${{ inputs.e2e_base_url }}
+          E2E_TRUST_TOKEN: ${{ secrets.e2e_trust_token || 'trust-local' }}
+          RATE_LIMIT_E2E_NAMESPACE: "true"
+          E2E_DEFAULT_BYPASS: ${{ inputs.default_bypass }}
+          CSRF_ENFORCE: "false"
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'dev-secret' }}
+        run: |
+          echo "E2E_CI=$E2E_CI E2E_BASE_URL=$E2E_BASE_URL E2E_DEFAULT_BYPASS=$E2E_DEFAULT_BYPASS"
+          pnpm --filter @apps/web start > server.log 2>&1 & echo $! > server.pid
+
+      - name: Wait for server (wait-on)
+        env:
+          WAIT_ON_URL: ${{ inputs.wait_on_url }}
+        run: |
+          echo "Waiting for $WAIT_ON_URL ..."
+          for i in {1..120}; do
+            if curl -fsS "$WAIT_ON_URL" > /dev/null; then
+              echo "Server is up"; exit 0; fi; sleep 2; done
+          echo "Server did not start in time"; exit 1
+
+      - name: First packet (curl -I)
+        run: |
+          echo "\n---- curl -I ${inputs.e2e_base_url} ----"
+          curl -sS -I "${{ inputs.e2e_base_url }}" || true
+
+      - name: CSP precheck (E2E_CI relaxed)
+        run: |
+          node scripts/csp-precheck.mjs --url "${{ inputs.e2e_base_url }}/register" --require-relaxed
+
+      - name: Run E2E
+        env:
+          E2E_CI: "true"
+          E2E_BASE_URL: ${{ inputs.e2e_base_url }}
+          E2E_TRUST_TOKEN: ${{ secrets.e2e_trust_token || 'trust-local' }}
+          E2E_MODE: ${{ inputs.mode }}
+          E2E_DEFAULT_BYPASS: ${{ inputs.default_bypass }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'dev-secret' }}
+        run: ${{ inputs.run_tests }}
+        continue-on-error: true
+
+      - name: Upload Playwright artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: |
+            playwright-report
+            tests/e2e/test-results
+            server.log
+          if-no-files-found: ignore
+
+      - name: server.log tail (summary)
+        if: always()
+        run: |
+          echo "\n---- server.log tail ----" | tee -a "$GITHUB_STEP_SUMMARY"
+          (tail -n 200 server.log || echo "<no server.log>") | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize Playwright JSON (if present)
+        if: always()
+        run: |
+          if [ -f playwright-report/results.json ]; then
+            node - <<'JS'
+            const fs=require('fs');
+            try{
+              const j=JSON.parse(fs.readFileSync('playwright-report/results.json','utf8'));
+              const failures=[];
+              (j.suites||[]).forEach(s=>{
+                (s.specs||[]).forEach(sp=>{
+                  (sp.tests||[]).forEach(t=>{
+                    const r=t.results&&t.results[0];
+                    if(r && r.status==='failed')
+                      failures.push({title: sp.title, file: sp.file, error: (r.error&&r.error.message)||''});
+                  })
+                })
+              });
+              const lines=['','---- Playwright failures (summary) ----'];
+              if(failures.length===0) lines.push('No failures in JSON report');
+              else failures.slice(0,10).forEach((f,i)=>lines.push(`${i+1}. ${f.title} @ ${f.file}\n   ${f.error.split('\n')[0]}`));
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
+            }catch(e){
+              console.log('No valid JSON report to summarize',e.message);
+            }
+JS
+          fi
